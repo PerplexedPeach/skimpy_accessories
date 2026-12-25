@@ -36,11 +36,10 @@ F:\SteamLibrary\steamapps\workshop\content\1158310\2962333032
 From the complete mod distribution (including `descriptor.mod`, `src`, `common`, `gfx`, and `localization`), run:
 
 ```bash
-python -m pip install -r requirements-morphs.txt
 python create_compatible_files.py --install
 ```
 
-On Windows, `py` may be used instead of `python`. Select a detected path, a custom path, or skip each of CBO, CFP, POD, AGOT and LOTR. Steam Workshop paths are detected from Steam libraries, including additional libraries and the selected game directory. CBO supports a single mod folder or the Base, Mesh and Animation components in load order. If both CFP and CBO are selected, the installer also asks whether to include an enabled CFP CBO Patch.
+On Windows, `py` may be used instead of `python`. After confirmation, the installer checks NumPy/SciPy and installs missing dependencies using the same Python interpreter and pip (internet access may be required). It does not upgrade already-compatible packages. If installation fails, no existing mod files are replaced. Use `--skip-morphs` for a dependency-free installation. Select a detected path, a custom path, or skip each of CBO, CFP, POD, AGOT and LOTR. Steam Workshop paths are detected from Steam libraries, including additional libraries and the selected game directory. CBO supports a single mod folder or the Base, Mesh and Animation components in load order. If both CFP and CBO are selected, the installer also asks whether to include an enabled CFP CBO Patch.
 
 The installer creates a local `Skimpy Accessories` base mod and separate compatibility mods for CBO and selected Workshop mods in the detected CK3 user data mod directory. Existing copies of these named local mods are backed up before replacement. The original Workshop mods are not changed. Enable the base mod and only the compatibility patches appropriate to the active playset, after their dependencies. Disable any duplicate copy of the original Skimpy Accessories.
 

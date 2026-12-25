@@ -7,6 +7,9 @@ import tempfile
 import sys
 import shutil
 import struct
+import subprocess
+import importlib
+import site
 
 UTF8_BOM = u'\ufeff'
 settings_file = "./settings.pkl"
@@ -582,6 +585,45 @@ def load_morph_dependencies():
         np, cKDTree = numpy_module, tree_class
 
 
+MORPH_REQUIREMENTS = ("numpy>=1.24", "scipy>=1.10")
+
+
+def prepare_morph_dependencies():
+    """Install missing packages for this Python before touching any mod files."""
+    # Probe in a new process: importing NumPy and then changing its installed
+    # version in the same process can leave incompatible binary modules loaded.
+    if np is not None and cKDTree is not None:
+        return
+    probe = [sys.executable, "-c", "import numpy; from scipy.spatial import cKDTree"]
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    try:
+        if subprocess.run(probe, **quiet).returncode != 0:
+            print("Installing morph dependencies (NumPy and SciPy) using " + sys.executable, flush=True)
+            pip = [sys.executable, "-m", "pip"]
+            if subprocess.run([*pip, "--version"], **quiet).returncode != 0:
+                print("pip is unavailable; attempting Python ensurepip.", flush=True)
+                subprocess.run([sys.executable, "-m", "ensurepip", "--upgrade"], check=True)
+            # No --upgrade or --force-reinstall: keep already-compatible packages.
+            subprocess.run([*pip, "install", "--disable-pip-version-check",
+                            *MORPH_REQUIREMENTS], check=True)
+            if subprocess.run(probe, **quiet).returncode != 0:
+                raise ValueError("NumPy/SciPy still cannot be imported after installation. "
+                                 "Check the Python environment or use --skip-morphs.")
+        # pip may have created a user-site directory that did not exist when
+        # the current Python process started (notably on a fresh Windows install).
+        if site.ENABLE_USER_SITE:
+            user_site = site.getusersitepackages()
+            if user_site not in sys.path and Path(user_site).is_dir():
+                site.addsitedir(user_site)
+        importlib.invalidate_caches()
+        load_morph_dependencies()
+        print("Morph dependencies ready.")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError("Could not install NumPy/SciPy automatically. "
+                         "Check internet access and Python/pip permissions, or use --skip-morphs. "
+                         "No installed mod files have been changed.") from exc
+
+
 def parse(b):
  if b[:4] != b'@@b@':
   raise ValueError('Unsupported PDX mesh signature')
@@ -991,9 +1033,13 @@ def install_main(morphs=True):
         for name in [BASE_MOD_NAME] + [INSTALL_MOD_NAMES[m] for m in INSTALL_MOD_NAMES
                                       if selections[m]]:
             print("  " + str(root / name))
+        if morphs:
+            print("Missing NumPy/SciPy packages will be installed into this Python environment if needed.")
         if input("Install now? [y/N]: ").strip().lower() != "y":
             print("Installation cancelled; no mod files changed.")
             return
+        if morphs:
+            prepare_morph_dependencies()
         # All generation completes before any installed copy is replaced.
         with tempfile.TemporaryDirectory(prefix="skimpy-stage-", dir=str(root.parent)) as directory:
             stage = Path(directory)

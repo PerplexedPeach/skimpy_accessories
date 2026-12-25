@@ -167,6 +167,22 @@ class InstallTests(unittest.TestCase):
         self.assertEqual((self.target / base / "old.txt").read_text(), "old file")
         self.assertEqual((self.target / (base + ".mod")).read_text(), "old metadata")
 
+    def test_dependency_failure_before_staging_leaves_previous_mod(self):
+        base = generator.BASE_MOD_NAME
+        self.write(self.target / base / "old.txt", "keep")
+        with working_directory(self.source), redirect_stdout(StringIO()), \
+             patch.object(generator, "choose_install_root", return_value=self.target), \
+             patch.object(generator, "choose_mod_paths", return_value=[]), \
+             patch.object(generator, "load_game_settings"), \
+             patch.dict(generator.settings, {generator.gamedir: str(self.game)}), \
+             patch("builtins.input", return_value="y"), \
+             patch.object(generator, "prepare_morph_dependencies", side_effect=ValueError("pip failed")), \
+             patch.object(generator, "stage_install") as stage:
+            with self.assertRaisesRegex(SystemExit, "pip failed"):
+                generator.install_main()
+            stage.assert_not_called()
+        self.assertEqual((self.target / base / "old.txt").read_text(), "keep")
+
     def test_install_mode_decline_does_not_touch_mods(self):
         with working_directory(self.source), redirect_stdout(StringIO()), \
              patch.object(generator, "choose_install_root", return_value=self.target), \
