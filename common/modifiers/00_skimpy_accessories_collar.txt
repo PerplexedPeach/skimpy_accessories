@@ -1,4 +1,4 @@
-# Standalone definition required by the original CFP necklace weight trigger.
+﻿# Standalone definition required by the original CFP necklace weight trigger.
 # Matches the author's Dynamic Affairs modifier; never applied by this mod.
 # Keep the original key and values for compatibility with external scripts.
 wearing_sub_collar = {
