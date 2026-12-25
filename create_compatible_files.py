@@ -14,7 +14,7 @@ else:
 gamedir = "gamedir"
 if gamedir not in settings or not os.path.exists(settings[gamedir]):
     gamedir_response = input(
-        "Enter the path to your game directory: e.g. C:\Program Files (x86)\Steam\steamapps\common\Crusader Kings III\game")
+        r"Enter the path to your game directory: e.g. C:\Program Files (x86)\Steam\steamapps\common\Crusader Kings III\game")
     settings[gamedir] = gamedir_response
 
 # save settings
@@ -22,8 +22,66 @@ with open(settings_file, 'wb') as f:
     pickle.dump(settings, f)
 
 
+# Match entire quoted strings and comments before scanning structural tokens.
+# Offsets refer to the original text, so we can edit only index values.
+SCRIPT_TOKEN = re.compile(r'#[^\r\n]*|"(?:\\.|[^"\\])*"|[{}=]|[^\s{}="#]+')
+
+
+def script_tokens(content):
+    return [match for match in SCRIPT_TOKEN.finditer(content)
+            if not match.group().startswith("#")]
+
+
+def find_scope(content, scope_name, filename):
+    tokens = script_tokens(content)
+    lower, upper = 0, len(tokens)
+    for name in scope_name.split(":"):
+        # Preserve the original first-match rule, but only for actual
+        # assignments inside the enclosing scope.
+        match = next((i for i in range(lower, upper - 2)
+                      if tokens[i].group() in (name, '"' + name + '"')
+                      and tokens[i + 1].group() == "="
+                      and tokens[i + 2].group() == "{"), None)
+        if match is None:
+            raise ValueError("Couldn't find scope " + name + " in " + filename)
+        opening = match + 2
+        depth = 1
+        for closing in range(opening + 1, upper):
+            value = tokens[closing].group()
+            if value == "{":
+                depth += 1
+            elif value == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+        else:
+            raise ValueError("Unclosed scope " + name + " in " + filename)
+        lower, upper = opening + 1, closing
+    return tokens[opening].end(), tokens[closing].start()
+
+
+def index_tokens(content):
+    tokens = script_tokens(content)
+    return [tokens[i + 2] for i in range(len(tokens) - 2)
+            if tokens[i].group() == "index"
+            and tokens[i + 1].group() == "="
+            and re.fullmatch(r"[0-9]+", tokens[i + 2].group())]
+
+
+def renumber_indices(base, fragment):
+    existing = index_tokens(base)
+    if not existing:
+        return fragment
+    next_index = max(int(token.group()) for token in existing) + 1
+    # Replace by original offsets in reverse order, never by a global search.
+    for offset, token in reversed(list(enumerate(index_tokens(fragment)))):
+        fragment = (fragment[:token.start()] + str(next_index + offset)
+                    + fragment[token.end():])
+    return fragment
+
+
 def create_combined_compatible_file(relative_path, enclosing_scope_name, game_directory=None):
-    """
+    r"""
     Create a merged copy of a file that is compatible with the game.
     Look for our source under relative_path, find the same game file under the game_directory and merge them by
     adding our file content at the end, preceding a specified number of closing braces.
@@ -60,48 +118,22 @@ def create_combined_compatible_file(relative_path, enclosing_scope_name, game_di
     with open(game_file, 'r', encoding='utf-8') as f:
         game_content = f.read().strip(UTF8_BOM)
 
-    # find the innermost enclosing scope
-    scopes = enclosing_scope_name.split(":")
-    idx = 0
-    for scope in scopes:
-        idx = game_content.find(scope, idx)
-        if idx == -1:
-            raise Exception("Couldn't find scope " + scope + " in " + game_file)
-    # we are now at the start of the scope name, go to the end of the scope by finding the matching brace
-    istart = []
-    this_content_start_idx = idx
-    i = 0
-    for i, c in enumerate(game_content[idx:]):
-        if c == '{':
-            istart.append(i)
-        elif c == '}':
-            istart.pop()
-            if not istart:
-                break
-    idx += i
+    # Resolve the named block and its actual closing brace, ignoring comments
+    # and quoted values. Keep whitespace and all other content unchanged.
+    start, idx = find_scope(game_content, enclosing_scope_name, game_file)
+    src_content = renumber_indices(game_content[start:idx], src_content)
 
-    # insert src_content before the last num_trailing_braces closing braces
-    # go back to the first non-whitespace character
-    while game_content[idx - 1] in [" ", "\t", "\n", "\r"]:
+    # Do not accidentally comment out the closing brace when a fragment
+    # ends in a comment without a newline.
+    if not src_content.endswith(("\n", "\r")):
+        last_token = None
+        for last_token in SCRIPT_TOKEN.finditer(src_content):
+            pass
+        if last_token and last_token.group().startswith("#"):
+            src_content += "\n"
+
+    while idx > start and game_content[idx - 1].isspace():
         idx -= 1
-
-    # automate the process of incrementing the index of the containing block
-    last_block = game_content[this_content_start_idx:idx]
-    # find the last index in the block
-    to_find = r"index\s*=\s*(\d+)"
-    last_index = None
-    for match in re.finditer(to_find, last_block):
-        last_index = match.group(1)
-
-    if last_index is not None:
-        # increment this index in the src_content
-        our_index = int(last_index) + 1
-        # replace any index in the src_content with our_index but increment it with each match
-        # can't just iterate over matches since the source content will change
-        matches = re.findall(to_find, src_content)
-        for match in matches:
-            src_content = src_content.replace(match, str(our_index), 1)
-            our_index += 1
 
     # insert src_content before the last num_trailing_braces closing braces
     game_content = game_content[:idx] + '\n' + src_content + game_content[idx:]
