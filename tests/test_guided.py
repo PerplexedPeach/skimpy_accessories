@@ -2,6 +2,7 @@
 from pathlib import Path
 from unittest.mock import patch
 import os
+import pickle
 import sys
 import tempfile
 import unittest
@@ -112,6 +113,93 @@ class GuidedTests(unittest.TestCase):
         game.mkdir(parents=True)
         with patch.dict(generator.settings, {generator.gamedir: str(game)}):
             self.assertIn(library, generator.steam_install_roots())
+
+    def make_game(self, library, folder="Crusader Kings III"):
+        path = library / "steamapps" / "common" / folder / "game"
+        (path / "common" / "genes").mkdir(parents=True)
+        (path / "gfx").mkdir()
+        return path.resolve()
+
+    def test_game_auto_detection_from_steam_libraries(self):
+        missing = self.root / "missing"
+        game = self.make_game(self.root / "Steam D")
+        with patch.object(generator, "settings", {}), \
+             patch.object(generator, "steam_library_roots", return_value=[missing, self.root / "Steam D"]), \
+             patch("builtins.input", return_value="1"):
+            self.assertEqual(generator.choose_game_path(), game)
+
+    def test_game_manifest_nonstandard_install_folder(self):
+        library = self.root / "Steam custom"
+        game = self.make_game(library, "My CK3")
+        self.write(library / "steamapps" / "appmanifest_1158310.acf",
+                   '"AppState"\n{\n"installdir" "My CK3"\n}\n')
+        with patch.object(generator, "settings", {}):
+            self.assertEqual(generator.game_defaults([library]), [game])
+
+    def test_game_multiple_installs_choose_and_reprompt(self):
+        libraries = [self.root / "Steam C", self.root / "Steam D"]
+        first, second = [self.make_game(library) for library in libraries]
+        with patch.object(generator, "settings", {}), \
+             patch.object(generator, "steam_library_roots", return_value=libraries), \
+             patch("builtins.input", side_effect=["1", "7", "1", "2"]):
+            self.assertEqual(generator.choose_game_path(), second)
+        self.assertNotEqual(first, second)
+
+    def test_game_custom_path_reprompt_accept_install_root(self):
+        game = self.make_game(self.root / "Custom")
+        with patch.object(generator, "settings", {}), \
+             patch.object(generator, "steam_library_roots", return_value=[]), \
+             patch("builtins.input", side_effect=["1", "2", str(self.root / "missing"),
+                                               "2", '"' + str(game.parent) + '"']):
+            self.assertEqual(generator.choose_game_path(), game)
+
+    def test_game_cached_path_deduplicated_and_settings_saved(self):
+        library = self.root / "Steam D"
+        game = self.make_game(library)
+        config = self.root / "settings.pkl"
+        with config.open("wb") as stream:
+            pickle.dump({generator.gamedir: str(game), "unchanged": "keep"}, stream)
+        with patch.object(generator, "settings", {}), \
+             patch.object(generator, "settings_file", str(config)), \
+             patch.object(generator, "steam_library_roots", return_value=[library]), \
+             patch("builtins.input", return_value="1") as prompt:
+            generator.load_game_settings(guided=True)
+            self.assertEqual(generator.settings[generator.gamedir], str(game))
+            self.assertEqual(generator.game_defaults([library]), [game])
+            prompt.assert_called_once()
+        with config.open("rb") as stream:
+            self.assertEqual(pickle.load(stream), {generator.gamedir: str(game), "unchanged": "keep"})
+
+    def test_game_invalid_saved_path_is_ignored(self):
+        library = self.root / "Steam D"
+        game = self.make_game(library)
+        with patch.object(generator, "settings", {generator.gamedir: str(self.root / "wrong")}):
+            self.assertEqual(generator.game_defaults([library]), [game])
+
+    def test_game_cancel_preserves_settings_file(self):
+        config = self.root / "settings.pkl"
+        with config.open("wb") as stream:
+            pickle.dump({generator.gamedir: "old"}, stream)
+        original = config.read_bytes()
+        with patch.object(generator, "settings", {}), \
+             patch.object(generator, "settings_file", str(config)), \
+             patch.object(generator, "steam_library_roots", return_value=[]), \
+             patch("builtins.input", return_value="3"):
+            with self.assertRaises(SystemExit):
+                generator.load_game_settings(guided=True)
+        self.assertEqual(config.read_bytes(), original)
+
+    def test_legacy_game_settings_retains_manual_prompt(self):
+        config = self.root / "legacy.pkl"
+        game = self.make_game(self.root / "Steam")
+        with patch.object(generator, "settings", {}), \
+             patch.object(generator, "settings_file", str(config)), \
+             patch.object(generator, "choose_game_path") as guided, \
+             patch("builtins.input", return_value=str(game)) as prompt:
+            generator.load_game_settings()
+            self.assertEqual(generator.settings[generator.gamedir], str(game))
+            prompt.assert_called_once()
+            guided.assert_not_called()
 
     def test_renamed_split_components_via_descriptors(self):
         parent = self.root / "renamed"

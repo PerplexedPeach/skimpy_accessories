@@ -17,7 +17,7 @@ gamedir = "gamedir"
 settings = {}
 
 
-def load_game_settings():
+def load_game_settings(guided=False):
     global settings
     # load settings if it exists, otherwise create an empty dictionary for it
     if not os.path.exists(settings_file):
@@ -26,7 +26,9 @@ def load_game_settings():
         with open(settings_file, 'rb') as f:
             settings = pickle.load(f)
 
-    if gamedir not in settings or not os.path.exists(settings[gamedir]):
+    if guided:
+        settings[gamedir] = str(choose_game_path())
+    elif gamedir not in settings or not os.path.exists(settings[gamedir]):
         gamedir_response = input(
             r"Enter the path to your game directory: e.g. C:\Program Files (x86)\Steam\steamapps\common\Crusader Kings III\game")
         settings[gamedir] = gamedir_response
@@ -383,6 +385,77 @@ def steam_library_roots():
             if path not in libraries:
                 libraries.append(path)
     return libraries
+
+
+def valid_game_path(path):
+    """Accept the CK3 game directory or its parent installation directory."""
+    for candidate in (path, path / "game"):
+        if (candidate / "common" / "genes").is_dir() and (candidate / "gfx").is_dir():
+            return candidate.resolve()
+    return None
+
+
+def game_defaults(libraries=None):
+    """Find CK3 in the saved path and every registered Steam library."""
+    candidates = []
+    if settings.get(gamedir):
+        candidates.append(Path(settings[gamedir]))
+    if libraries is None:
+        libraries = steam_library_roots()
+    for root in libraries:
+        steamapps = root / "steamapps"
+        # Steam's manifest also covers renamed or nonstandard install folders.
+        manifest = steamapps / ("appmanifest_" + CK3_WORKSHOP_ID + ".acf")
+        try:
+            content = manifest.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
+            content = ""
+        match = re.search(r'"installdir"\s*"([^"\\/]+)"', content, re.IGNORECASE)
+        if match and match.group(1) not in (".", ".."):
+            candidates.append(steamapps / "common" / match.group(1) / "game")
+        candidates.append(steamapps / "common" / "Crusader Kings III" / "game")
+    paths = []
+    for candidate in candidates:
+        path = valid_game_path(candidate)
+        if path is not None and path not in paths:
+            paths.append(path)
+    return paths
+
+
+def choose_game_path():
+    """Use the same standard/custom selection flow as the mod directories."""
+    while True:
+        paths = game_defaults()
+        print("\nCrusader Kings III")
+        for i, path in enumerate(paths, 1):
+            print("  Detected installation " + str(i) + ": " + str(path))
+        if not paths:
+            print("  No valid CK3 installation found. Enter a custom path.")
+        choice = input("  1. Use standard path(s)\n"
+                       "  2. Enter custom path\n"
+                       "  3. Cancel installation\n"
+                       "  Select [1/2/3]: ").strip()
+        if choice == "3":
+            raise SystemExit("Installation cancelled; no mod files changed.")
+        if choice == "1":
+            if not paths:
+                print("Standard path not found. Select 2 for a custom path.")
+                continue
+            if len(paths) == 1:
+                return paths[0]
+            selected = input("  Select detected installation number: ").strip()
+            if selected.isdigit() and 1 <= int(selected) <= len(paths):
+                return paths[int(selected) - 1]
+            print("Invalid installation number.")
+        elif choice == "2":
+            value = input("  Enter CK3 game directory or installation directory: ").strip().strip('"')
+            if value:
+                path = valid_game_path(Path(os.path.expandvars(os.path.expanduser(value))))
+                if path is not None:
+                    return path
+            print("Invalid CK3 game directory (expected common/genes and gfx).")
+        else:
+            print("Invalid selection. Enter 1, 2 or 3.")
 
 
 def workshop_defaults(mod, libraries=None):
@@ -1021,8 +1094,9 @@ def install_main(morphs=True):
         version = source_version(source)
         root = choose_install_root()
         print("Target: " + str(root))
-        load_game_settings()
+        load_game_settings(guided=True)
         game = Path(settings[gamedir])
+        print("Game: " + str(game))
         if not (game / "common" / "genes").is_dir() or not (game / "gfx").is_dir():
             raise ValueError("Invalid CK3 game directory. Remove settings.pkl and retry.")
         selections = {mod: choose_mod_paths(mod) for mod in INSTALL_MOD_NAMES}
