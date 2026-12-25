@@ -462,7 +462,7 @@ def generate_for_layers(paths, output):
 BASE_MOD_NAME = "Skimpy Accessories"
 SUPPORTED_VERSION = "1.21.*"
 INSTALL_MOD_NAMES = {
-    "CBO": BASE_MOD_NAME,
+    "CBO": BASE_MOD_NAME + " CBO Compatibility",
     "CFP": BASE_MOD_NAME + " CFP Compatibility",
     "POD": BASE_MOD_NAME + " POD Compatibility",
     "AGOT": BASE_MOD_NAME + " AGOT Compatibility",
@@ -563,7 +563,19 @@ def choose_cfp_cbo_patch(root):
             print("Invalid selection.")
 
 
-def stage_install(source, stage, root, version, game, selections, cfp_cbo_patch):
+def generate_morphs(source, output, layers, profile):
+    try:
+        from morph_generator import generate
+    except ImportError as exc:
+        raise ValueError("Morph generation requires NumPy and SciPy; run "
+                         "python -m pip install -r requirements-morphs.txt or use --skip-morphs.") from exc
+    try:
+        return generate(source, output, layers, profile)
+    except (AssertionError, KeyError, IndexError) as exc:
+        raise ValueError("Unsupported binary mesh format; use --skip-morphs to retain original models.") from exc
+
+
+def stage_install(source, stage, root, version, game, selections, cfp_cbo_patch, morphs=True):
     # The base mod must contain the assets regardless of whether CBO is selected.
     base = stage / BASE_MOD_NAME
     base.mkdir()
@@ -580,11 +592,22 @@ def stage_install(source, stage, root, version, game, selections, cfp_cbo_patch)
         raise ValueError("Required vanilla files are missing: " + ", ".join(missing))
     generate_for_layers([game], base)
     cbo = selections.get("CBO", [])
-    if cbo:
-        print("\nApplying CBO compatibility to base mod:")
-        generate_for_layers(cbo, base)
+    if morphs:
+        generate_morphs(source, base, [game], "vanilla")
     write_install_metadata(stage, root, BASE_MOD_NAME, version, thumbnail)
     names = [BASE_MOD_NAME]
+    if cbo:
+        name = INSTALL_MOD_NAMES["CBO"]
+        output = stage / name
+        output.mkdir()
+        print("\nGenerating " + name + ":")
+        count = generate_for_layers(cbo, output)
+        if morphs:
+            count += generate_morphs(source, output, [game, *cbo], "cbo")
+        if not count:
+            raise ValueError("No matching CBO files generated. Check the selected directories.")
+        write_install_metadata(stage, root, name, version)
+        names.append(name)
     for mod in ("CFP", "POD", "AGOT", "LOTR"):
         paths = selections.get(mod, [])
         if not paths:
@@ -632,7 +655,7 @@ def publish_install(stage, root, names):
     return backup
 
 
-def install_main():
+def install_main(morphs=True):
     source = Path.cwd()
     try:
         version = source_version(source)
@@ -650,7 +673,7 @@ def install_main():
         cfp_cbo_patch = (choose_cfp_cbo_patch(root)
                          if selections["CBO"] and selections["CFP"] else [])
         print("\nThe following mods will be installed/refreshed (existing copies will be backed up):")
-        for name in [BASE_MOD_NAME] + [INSTALL_MOD_NAMES[m] for m in ("CFP", "POD", "AGOT", "LOTR")
+        for name in [BASE_MOD_NAME] + [INSTALL_MOD_NAMES[m] for m in INSTALL_MOD_NAMES
                                       if selections[m]]:
             print("  " + str(root / name))
         if input("Install now? [y/N]: ").strip().lower() != "y":
@@ -659,14 +682,14 @@ def install_main():
         # All generation completes before any installed copy is replaced.
         with tempfile.TemporaryDirectory(prefix="skimpy-stage-", dir=str(root.parent)) as directory:
             stage = Path(directory)
-            names = stage_install(source, stage, root, version, game, selections, cfp_cbo_patch)
+            names = stage_install(source, stage, root, version, game, selections, cfp_cbo_patch, morphs=morphs)
             backup = publish_install(stage, root, names)
         print("\nInstalled under: " + str(root))
         for name in names:
             print("  " + name)
         if backup:
             print("Backup: " + str(backup))
-        print("Enable the base mod, then the appropriate compatibility mod(s) after their dependencies.")
+        print("Enable the base mod, then CBO Compatibility if using CBO, then the appropriate CFP/other compatibility mod after its dependencies. Disable unused compatibility mods.")
     except (OSError, ValueError) as exc:
         raise SystemExit("Installation error: " + str(exc))
 
@@ -686,9 +709,12 @@ def legacy_main():
 def main():
     parser = argparse.ArgumentParser(description="Generate CK3 compatibility files")
     parser.add_argument("--install", action="store_true", help="Select mods, generate and install local CK3 mods")
+    parser.add_argument("--skip-morphs", action="store_true", help="Install generated definitions only; retain original meshes (use for untested body mods)")
     args = parser.parse_args()
+    if args.skip_morphs and not args.install:
+        parser.error("--skip-morphs requires --install")
     if args.install:
-        install_main()
+        install_main(morphs=not args.skip_morphs)
     else:
         legacy_main()
 

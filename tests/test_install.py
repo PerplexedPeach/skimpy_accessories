@@ -56,11 +56,11 @@ class InstallTests(unittest.TestCase):
         with working_directory(self.source), redirect_stdout(StringIO()):
             return generator.stage_install(self.source, self.stage, self.target,
                                            generator.source_version(self.source), self.game,
-                                           selections, extra)
+                                           selections, extra, morphs=False)
 
     def test_all_names_descriptors_assets_and_dependencies(self):
         names = self.build(self.mods)
-        self.assertEqual(names, list(generator.INSTALL_MOD_NAMES.values()))
+        self.assertEqual(names, [generator.BASE_MOD_NAME, *generator.INSTALL_MOD_NAMES.values()])
         for name in names:
             inner = (self.stage / name / "descriptor.mod").read_text()
             outer = (self.stage / (name + ".mod")).read_text()
@@ -80,10 +80,24 @@ class InstallTests(unittest.TestCase):
         for name in names[1:]:
             self.assertFalse((self.stage / name / "localization").exists())
             self.assertFalse((self.stage / name / "gfx/models").exists())
-        self.assertIn("new = { index = 11 }", (base / GENE).read_text(encoding="utf-8-sig"))
+        self.assertIn("new = { index = 2 }", (base / GENE).read_text(encoding="utf-8-sig"))
+        self.assertIn("new = { index = 11 }", (self.stage / generator.INSTALL_MOD_NAMES["CBO"] / GENE).read_text(encoding="utf-8-sig"))
         self.assertEqual((self.source / GENE).read_text(), "outdated fixture")
         generator.publish_install(self.stage, self.target, names)
         self.assertTrue((self.target / (generator.BASE_MOD_NAME + ".mod")).exists())
+
+    def test_morph_profiles_are_isolated(self):
+        with working_directory(self.source), redirect_stdout(StringIO()), \
+             patch.object(generator, "generate_morphs", return_value=5) as morph:
+            names = generator.stage_install(self.source, self.stage, self.target,
+                                            "0.2.5", self.game, self.mods, [])
+        self.assertIn(generator.INSTALL_MOD_NAMES["CBO"], names)
+        self.assertEqual(morph.call_count, 2)
+        self.assertEqual(morph.call_args_list[0].args,
+                         (self.source, self.stage / generator.BASE_MOD_NAME, [self.game], "vanilla"))
+        self.assertEqual(morph.call_args_list[1].args,
+                         (self.source, self.stage / generator.INSTALL_MOD_NAMES["CBO"],
+                          [self.game, *self.mods["CBO"]], "cbo"))
 
     def test_cfp_cbo_patch_priority(self):
         patch_dir = self.root / "CFP CBO Patch"
@@ -137,7 +151,7 @@ class InstallTests(unittest.TestCase):
              patch.object(generator, "load_game_settings"), \
              patch.dict(generator.settings, {generator.gamedir: str(self.game)}), \
              patch("builtins.input", return_value="y"):
-            generator.install_main()
+            generator.install_main(morphs=False)
         self.assertTrue((self.target / (generator.BASE_MOD_NAME + ".mod")).is_file())
         self.assertTrue((self.target / (generator.INSTALL_MOD_NAMES["CFP"] + ".mod")).is_file())
         self.assertFalse((self.target / (generator.INSTALL_MOD_NAMES["POD"] + ".mod")).exists())
@@ -160,7 +174,7 @@ class InstallTests(unittest.TestCase):
              patch.object(generator, "load_game_settings"), \
              patch.dict(generator.settings, {generator.gamedir: str(self.game)}), \
              patch("builtins.input", return_value="n"):
-            generator.install_main()
+            generator.install_main(morphs=False)
         self.assertEqual(list(self.target.iterdir()), [])
 
 
