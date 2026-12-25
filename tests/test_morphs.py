@@ -35,8 +35,8 @@ class MorphTests(unittest.TestCase):
         self.assertEqual(len(morph.COMMON),5)
         self.assertEqual(len(morph.CBO),12)
 
-    def test_experimental_profiles_cover_every_remaining_outfit(self):
-        self.assertEqual({(gender, basename or folder) for gender, folder, basename, _ in morph.EXPERIMENTAL_CBO}, {
+    def test_discovered_profiles_cover_every_remaining_outfit(self):
+        self.assertEqual({(gender, basename or folder) for gender, folder, basename, _ in morph.DISCOVERED_CBO}, {
             ("female", "lida_dress_harness"), ("female", "lida_asymmetric_dress"),
             ("female", "lida_plunge_dress"), ("female", "lida_skimpy_plate_legs"),
             ("male", "lida_l_harness_1")})

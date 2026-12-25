@@ -1,0 +1,15 @@
+# Standalone definition required by the original CFP necklace weight trigger.
+# Matches the author's Dynamic Affairs modifier; never applied by this mod.
+# Keep the original key and values for compatibility with external scripts.
+wearing_sub_collar = {
+	icon = prison_negative
+	monthly_prestige = -1
+	dread_decay_mult = 0.3
+	dread_baseline_add = -20
+	attraction_opinion = 15
+	stress_loss_mult = 0.1
+	direct_vassal_opinion = -5
+	intrigue = 2
+	prowess = -2
+	ai_boldness = -25
+}

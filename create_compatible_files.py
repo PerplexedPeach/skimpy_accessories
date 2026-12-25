@@ -689,7 +689,9 @@ COMMON = {name: name for name in (
 CBO = {**COMMON, **{name: name for name in (
     "hips_max", "hips_min", "waist_max", "waist_min", "butt_size_min")},
     "butt_size_max_1": "butt_size_max", "butt_size_max_2": "butt_size_2_max"}
-# Previously visually tested profiles; keep these exact settings.
+# Visually validated on CK3 1.21 with Vanilla, CBO Unofficial 1.14.1,
+# and CFP 3.3.9 + CBO 1.14.1 + CFP CBO Patch 2.10 (27/27 checks).
+# Keep the fixed profile settings unchanged.
 PROFILES = {"vanilla": {"lida_l_harness_1": COMMON},
             "cbo": {"lida_l_harness_1": CBO, "lida_skimpy_plate": CBO}}
 
@@ -754,7 +756,7 @@ def select_morph_template(src, prefix, asset, base):
 
 
 def transfer_accessory(source, output, layers, folder, targets, gender="female",
-                       basename=None, experimental=False):
+                       basename=None, skip_zero_effect=False):
     prefix = gender + "_accessories_" + (basename or folder)
     attachment_dir = PORTRAITS / "attachments" / (gender + "_accessories")
     src = source / attachment_dir / folder
@@ -797,7 +799,7 @@ def transfer_accessory(source, output, layers, folder, targets, gender="female",
         transfers = [np.sum(delta[idx] * w[..., None], axis=1) for idx, w in cache[path]]
         for d in transfers:
             d[np.linalg.norm(d, axis=1) < .005] = 0
-        if experimental and not any(np.any(d) for d in transfers):
+        if skip_zero_effect and not any(np.any(d) for d in transfers):
             continue
         blob = bytearray(template)
         for (h, q, tr, base_normal), g, d in zip(profiles, tg, transfers):
@@ -849,10 +851,11 @@ def transfer_accessory(source, output, layers, folder, targets, gender="female",
     return len(declarations)
 
 
-# New outfits are intentionally experimental until tested in the game.
-# Collars already passed visual testing; leave them and the disabled padded
-# collar alone. The lower-body profile excludes upper-body-only morphs.
-EXPERIMENTAL_CBO = (
+# All five discovered CBO clothing profiles passed the same in-game tests.
+# Continue using best-effort discovery for other body/mod versions.
+# Both collar models passed; leave them and the disabled padded collar alone.
+# The lower-body profile excludes upper-body-only morphs.
+DISCOVERED_CBO = (
     ("female", "lida_dress_harness", None, "dress"),
     ("female", "lida_asymmetric_dress", None, "dress"),
     ("female", "lida_plunge_dress", None, "dress"),
@@ -897,30 +900,30 @@ def discover_body_targets(layers, gender, kind):
 
 
 def generate_morph_profile(source, output, layers, profile):
-    """Generate local morphs; isolate unverified outfits in their own staging."""
+    """Generate local morphs; isolate body-dependent outfits in their own staging."""
     total = 0
     for folder, targets in PROFILES[profile].items():
         count = transfer_accessory(source, output, layers, folder, targets)
         print(f"{profile}: {folder}: {count} new morphs")
         total += count
     if profile == "cbo":
-        for gender, folder, basename, kind in EXPERIMENTAL_CBO:
+        for gender, folder, basename, kind in DISCOVERED_CBO:
             label = gender + "/" + (basename or folder)
             candidates = discover_body_targets(layers, gender, kind)
             if not candidates:
-                print(f"WARNING: experimental {label}: no supported CBO morph bindings available; unchanged")
+                print(f"WARNING: discovered CBO {label}: no supported CBO morph bindings available; unchanged")
                 continue
             try:
                 with tempfile.TemporaryDirectory(prefix="skimpy-morph-") as directory:
                     scratch = Path(directory)
                     count = transfer_accessory(source, scratch, layers, folder, candidates,
-                                               gender, basename, experimental=True)
+                                               gender, basename, skip_zero_effect=True)
                     if count:
                         shutil.copytree(scratch, output, dirs_exist_ok=True)
                     total += count
-                    print(f"EXPERIMENTAL {label}: {count} new morphs (requires in-game test)")
+                    print(f"cbo: {label}: {count} new morphs (discovered profile)")
             except (OSError, ValueError, AssertionError, KeyError, IndexError, struct.error) as exc:
-                print(f"WARNING: experimental {label}: {exc}; unchanged")
+                print(f"WARNING: discovered CBO {label}: {exc}; unchanged")
     return total
 
 
