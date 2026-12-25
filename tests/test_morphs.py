@@ -1,10 +1,13 @@
 """Synthetic fixtures; do not redistribute game or accessory meshes."""
 import struct
 import unittest
+from pathlib import Path
+import tempfile
 try:
     import numpy as np
-    import morph_generator as morph
-except ImportError:
+    import create_compatible_files as morph
+    morph.load_morph_dependencies()
+except (ImportError, ValueError):
     morph = None
 
 def field(name, values):
@@ -26,11 +29,32 @@ class MorphTests(unittest.TestCase):
         np.testing.assert_allclose(np.sum(p[idx]*weights[...,None],axis=1), [[.2,.3,0],[1,0,0]])
         self.assertTrue((weights >= 0).all())
 
-    def test_profiles_only_include_tested_assets(self):
+    def test_validated_profiles_are_unchanged(self):
         self.assertEqual(set(morph.PROFILES["vanilla"]), {"lida_l_harness_1"})
         self.assertEqual(set(morph.PROFILES["cbo"]), {"lida_l_harness_1","lida_skimpy_plate"})
         self.assertEqual(len(morph.COMMON),5)
         self.assertEqual(len(morph.CBO),12)
+
+    def test_experimental_profiles_cover_every_remaining_outfit(self):
+        self.assertEqual({(gender, basename or folder) for gender, folder, basename, _ in morph.EXPERIMENTAL_CBO}, {
+            ("female", "lida_dress_harness"), ("female", "lida_asymmetric_dress"),
+            ("female", "lida_plunge_dress"), ("female", "lida_skimpy_plate_legs"),
+            ("male", "lida_l_harness_1")})
+
+    def test_male_body_discovery_uses_real_binding_and_checks_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            body = root / morph.PORTRAITS / "male_body"
+            (body / "blendshapes").mkdir(parents=True)
+            (body / "blendshapes" / "actual_morph.mesh").write_bytes(b"fixture")
+            (body / "male_body.asset").write_text(
+                'blend_shape = { id = "actual" type = "blendshapes/actual_morph.mesh" }\n'
+                'blend_shape = { id = "missing" type = "blendshapes/missing.mesh" }\n'
+                'attribute = { name = "bs_body_shoulders_max" blend_shape = "actual" }\n'
+                'attribute = { name = "bs_body_shoulders_min" blend_shape = "missing" }\n'
+                'attribute = { name = "bs_body_unrelated" blend_shape = "actual" }\n')
+            self.assertEqual(morph.discover_body_targets([root], "male", "harness"),
+                             {"shoulders_max": Path("blendshapes/actual_morph.mesh")})
 
     def test_invalid_binary_rejected(self):
         with self.assertRaises(ValueError):

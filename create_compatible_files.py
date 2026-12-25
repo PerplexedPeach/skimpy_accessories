@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import sys
 import shutil
+import struct
 
 UTF8_BOM = u'\ufeff'
 settings_file = "./settings.pkl"
@@ -563,15 +564,329 @@ def choose_cfp_cbo_patch(root):
             print("Invalid selection.")
 
 
+# Optional morph generation. The legacy workflow and --skip-morphs have
+# no third-party dependencies. Import the numerical stack only on demand.
+np = None
+cKDTree = None
+
+
+def load_morph_dependencies():
+    global np, cKDTree
+    if np is None or cKDTree is None:
+        try:
+            import numpy as numpy_module
+            from scipy.spatial import cKDTree as tree_class
+        except ImportError as exc:
+            raise ValueError("Morph generation requires NumPy and SciPy; run "
+                             "python -m pip install -r requirements-morphs.txt or use --skip-morphs.") from exc
+        np, cKDTree = numpy_module, tree_class
+
+
+def parse(b):
+ if b[:4] != b'@@b@':
+  raise ValueError('Unsupported PDX mesh signature')
+ i=4; levels=[]; props={}
+ while i<len(b):
+  c=b[i]
+  if c==91:
+   lev=0
+   while b[i]==91:lev+=1;i+=1
+   j=b.index(0,i);name=b[i:j].decode();i=j+1
+   levels=levels[:lev-1]+[name]
+   # Preserve repeated sibling names (e.g. material meshes).
+   name0=name; n=1
+   while any(k[:len(levels)]==tuple(levels) for k in props):
+    levels[-1]=name0+'#'+str(n);n+=1
+  elif c==33:
+   n=b[i+1];name=b[i+2:i+2+n].decode();i+=n+2;t=chr(b[i]); count=struct.unpack_from('<I',b,i+1)[0];i+=5
+   if t in ('i','f'):
+    key=tuple(levels+[name])
+    if key in props:raise ValueError('Duplicate mesh field: '+str(key))
+    props[key]=(i,count,t);i+=4*count
+   elif t=='s':
+    for _ in range(count):
+     nn=struct.unpack_from('<I',b,i)[0];i+=4+nn
+   else:raise ValueError((i,t,count,levels,name))
+  else:raise ValueError((i,c,levels,b[i:i+80]))
+ if i != len(b):raise ValueError('Unexpected end of mesh')
+ return props
+def read(b,prop):
+ i,c,t=prop;return np.frombuffer(b,dtype='<f4' if t=='f' else '<i4',count=c,offset=i)
+def groups(b):
+ p=parse(b);out={}
+ for k,v in p.items():
+  if k[-1]=='p' and k[-2].startswith('mesh'):
+   path=k[:-1];out[path]={key[len(path):]:v for key,v in p.items() if key[:len(path)]==path}
+ return out
+def arrays(b,g): return {k:read(b,v) for k,v in g.items()}
+def unit(x):return x/np.maximum(np.linalg.norm(x,axis=1,keepdims=True),1e-12)
+def surface(q,p,tri,k=48):
+ t=p[tri]; centers=t.mean(1)
+ if not len(tri):raise ValueError('Body mesh has no triangles')
+ ids=cKDTree(centers).query(q,k=list(range(1,min(k,len(tri))+1)))[1]
+ A,B,C=np.moveaxis(t[ids],2,0); P=q[:,None,:]; U=B-A; V=C-A; W=P-A
+ dot=lambda x,y:np.sum(x*y,axis=-1)
+ d00=dot(U,U);d01=dot(U,V);d11=dot(V,V);d20=dot(W,U);d21=dot(W,V);den=d00*d11-d01*d01
+ v=np.divide(d11*d20-d01*d21,den,out=np.zeros_like(den),where=den>1e-15);w=np.divide(d00*d21-d01*d20,den,out=np.zeros_like(den),where=den>1e-15)
+ u=1-v-w;bary=np.stack([u,v,w],-1);D=A+v[...,None]*U+w[...,None]*V-P
+ best=np.where((bary>=0).all(-1)&(den>1e-15),dot(D,D),np.inf)
+ for ia,ib,a,b in [(0,1,A,B),(1,2,B,C),(2,0,C,A)]:
+  e=b-a;le=dot(e,e);f=np.clip(np.divide(dot(P-a,e),le,out=np.zeros_like(le),where=le>1e-15),0,1);d=dot(a+f[...,None]*e-P,a+f[...,None]*e-P)
+  mask=d<best;nw=np.zeros_like(bary);nw[...,ia]=1-f;nw[...,ib]=f;bary=np.where(mask[...,None],nw,bary);best=np.minimum(best,d)
+ j=best.argmin(1);r=np.arange(len(q));return tri[ids[r,j]],bary[r,j]
+def normals(p,tri):
+ t=p[tri];fn=np.cross(t[:,1]-t[:,0],t[:,2]-t[:,0]);n=np.zeros_like(p)
+ for j in range(3):np.add.at(n,tri[:,j],fn)
+ return unit(n)
+
+PORTRAITS = Path("gfx/models/portraits")
+BODY = PORTRAITS / "female_body"
+ATTACHMENTS = Path("gfx/models/portraits/attachments/female_accessories")
+COMMON = {name: name for name in (
+    "breast_shape_1", "breast_shape_2", "breast_shape_3", "breast_shape_4", "breast_size_2_max")}
+CBO = {**COMMON, **{name: name for name in (
+    "hips_max", "hips_min", "waist_max", "waist_min", "butt_size_min")},
+    "butt_size_max_1": "butt_size_max", "butt_size_max_2": "butt_size_2_max"}
+# Previously visually tested profiles; keep these exact settings.
+PROFILES = {"vanilla": {"lida_l_harness_1": COMMON},
+            "cbo": {"lida_l_harness_1": CBO, "lida_skimpy_plate": CBO}}
+
+
+def one_mesh(data):
+    parts = groups(data)
+    if len(parts) != 1:
+        raise ValueError("Expected one body mesh")
+    return arrays(data, next(iter(parts.values())))
+
+
+def body_morph(layers, name, gender="female"):
+    body_dir = PORTRAITS / (gender + "_body")
+    rel = (body_dir / name if isinstance(name, Path) else
+           body_dir / "blendshapes" / (gender + "_bs_body_" + name + ".mesh"))
+    owner = next((root for root in reversed(layers) if (root / rel).is_file()), None)
+    if owner is None:
+        raise ValueError("Required body morph not found: " + str(rel))
+    target = one_mesh((owner / rel).read_bytes())
+    # Animation can reorder the body mesh; match the morph's UV vertex order
+    # to its source body instead of subtracting unrelated vertex indices.
+    candidates = [owner, *reversed(layers)]
+    for root in dict.fromkeys(candidates):
+        path = root / body_dir / (gender + "_body.mesh")
+        if not path.is_file():
+            continue
+        data = one_mesh(path.read_bytes())
+        if np.array_equal(data[("u0",)], target[("u0",)]) and data[("p",)].shape == target[("p",)].shape:
+            return path, data, target
+    raise ValueError("No UV-compatible source body found for " + name)
+
+
+def effective_body(layers, gender="female"):
+    rel = PORTRAITS / (gender + "_body") / (gender + "_body.mesh")
+    path = next((root / rel for root in reversed(layers) if (root / rel).is_file()), None)
+    if path is None:
+        raise ValueError("No " + gender + " body mesh found in selected layers")
+    return one_mesh(path.read_bytes())
+
+
+def select_morph_template(src, prefix, asset, base):
+    """Select an existing skinless template with all matching mesh groups."""
+    declared = re.findall(r'blend_shape\s*=\s*\{[^{}]*?type\s*=\s*"([^"]+\.mesh)"', asset)
+    preferred = sorted(declared, key=lambda name: (not name.endswith("_bs_breast_size_max.mesh"),
+                                                  not name.endswith("_bs_fat.mesh")))
+    bg = list(groups(base).values())
+    for name in preferred:
+        file = Path(name)
+        if file.name != name or not (src / file).is_file():
+            continue
+        blob = (src / file).read_bytes()
+        tg = list(groups(blob).values())
+        if len(bg) != len(tg) or not bg:
+            continue
+        if all(not any(k[0] == "skin" for k in t)
+               and all(k in t and g[k][1:] == t[k][1:] for k in
+                       (("p",), ("n",), ("ta",), ("u0",), ("tri",),
+                        ("aabb", "min"), ("aabb", "max"), ("boundingsphere",)))
+               for g, t in zip(bg, tg)):
+            return blob, file.stem
+    raise ValueError("No compatible skinless morph template for " + prefix)
+
+
+def transfer_accessory(source, output, layers, folder, targets, gender="female",
+                       basename=None, experimental=False):
+    prefix = gender + "_accessories_" + (basename or folder)
+    attachment_dir = PORTRAITS / "attachments" / (gender + "_accessories")
+    src = source / attachment_dir / folder
+    dst = output / attachment_dir / folder
+    asset = (src / (prefix + ".asset")).read_text(encoding="utf-8-sig")
+    base = (src / (prefix + ".mesh")).read_bytes()
+    template, template_stem = select_morph_template(src, prefix, asset, base)
+    bg, tg = list(groups(base).values()), list(groups(template).values())
+    if not bg or len(bg) != len(tg):
+        raise ValueError("Incompatible morph template: " + folder)
+    profiles = []
+    for g, template_g in zip(bg, tg):
+        h = arrays(base, g)
+        q = h[("p",)].reshape(-1, 3).astype(float)
+        tr = h[("tri",)].reshape(-1, 3)
+        if template_g[("p",)][1] != q.size or template_g[("tri",)][1] != tr.size:
+            raise ValueError("Incompatible morph topology: " + folder)
+        profiles.append((h, q, tr, normals(q, tr)))
+    effective = effective_body(layers, gender)[("p",)].reshape(-1, 3)
+    effective_tree = cKDTree(effective)
+    cache = {}
+    declarations, attributes = [], []
+    dst.mkdir(parents=True, exist_ok=True)
+    for attr, file in targets.items():
+        if re.search(r'\bname\s*=\s*"bs_body_' + re.escape(attr) + r'"', asset):
+            continue
+        path, body, morph = body_morph(layers, file, gender)
+        p = body[("p",)].reshape(-1, 3).astype(float)
+        delta = morph[("p",)].reshape(-1, 3) - p
+        if not np.isfinite(delta).all():
+            raise ValueError("Non-finite body morph: " + file)
+        if path not in cache:
+            # Permit the verified CBO Animation reordering only when the
+            # point sets agree to within 0.01 game units, in both directions.
+            if (effective_tree.query(p)[0].max() > .01 or
+                    cKDTree(p).query(effective)[0].max() > .01):
+                raise ValueError("Effective body geometry differs from morph source: " + str(path))
+            tri = body[("tri",)].reshape(-1, 3)
+            cache[path] = [surface(q, p, tri) for _, q, _, _ in profiles]
+        transfers = [np.sum(delta[idx] * w[..., None], axis=1) for idx, w in cache[path]]
+        for d in transfers:
+            d[np.linalg.norm(d, axis=1) < .005] = 0
+        if experimental and not any(np.any(d) for d in transfers):
+            continue
+        blob = bytearray(template)
+        for (h, q, tr, base_normal), g, d in zip(profiles, tg, transfers):
+            pos = q + d
+            n = unit(h[("n",)].reshape(-1, 3) + normals(pos, tr) - base_normal)
+            tangents = h[("ta",)].reshape(-1, 4).copy()
+            tangents[:, :3] = unit(tangents[:, :3] - n * np.sum(tangents[:, :3] * n, axis=1, keepdims=True))
+
+            def put(key, values):
+                offset, count, dtype = g[key]
+                arr = np.asarray(values, dtype="<f4" if dtype == "f" else "<i4").ravel()
+                if arr.size != count or not np.isfinite(arr).all():
+                    raise ValueError("Invalid generated field: " + str(key))
+                blob[offset:offset + count * 4] = arr.tobytes()
+
+            put(("p",), pos)
+            put(("n",), n)
+            put(("ta",), tangents)
+            put(("u0",), h[("u0",)])
+            put(("tri",), h[("tri",)])
+            put(("aabb", "min"), pos.min(0))
+            put(("aabb", "max"), pos.max(0))
+            center = (pos.min(0) + pos.max(0)) / 2
+            put(("boundingsphere",), np.r_[center, np.linalg.norm(pos-center, axis=1).max()])
+        name = prefix + "_bs_" + attr
+        # Some assets use a distinct object name in their morph files.
+        old = (template_stem + "Shape").encode() + b"\0"
+        if blob.count(old) == 1:
+            blob = blob.replace(old, (name + "Shape").encode() + b"\0", 1)
+        verified = list(groups(blob).values())
+        if len(verified) != len(profiles):
+            raise ValueError("Generated mesh group count changed")
+        for g, (h, _, _, _) in zip(verified, profiles):
+            actual = arrays(blob, g)
+            if not (np.array_equal(actual[("tri",)], h[("tri",)]) and
+                    np.array_equal(actual[("u0",)], h[("u0",)])):
+                raise ValueError("Generated topology or UV mismatch")
+        (dst / (name + ".mesh")).write_bytes(blob)
+        declarations.append(f'\tblend_shape = {{ id = "{name}" type = "{name}.mesh" }}')
+        attributes.append(f'\tattribute = {{ name = "bs_body_{attr}" blend_shape = "{name}" }}')
+    if declarations:
+        # These original supported assets contain one pdxmesh and one entity.
+        if asset.count("pdxmesh = {") != 1 or asset.count("entity = {") != 1 or "\n\tmeshsettings" not in asset:
+            raise ValueError("Unsupported accessory asset structure: " + folder)
+        text = asset.replace("\n\tmeshsettings", "\n" + "\n".join(declarations) + "\n\n\tmeshsettings", 1)
+        end = text.rfind("}")
+        text = text[:end] + "\n".join(attributes) + "\n" + text[end:]
+        (dst / (prefix + ".asset")).write_text(text, encoding="utf-8")
+    return len(declarations)
+
+
+# New outfits are intentionally experimental until tested in the game.
+# Collars already passed visual testing; leave them and the disabled padded
+# collar alone. The lower-body profile excludes upper-body-only morphs.
+EXPERIMENTAL_CBO = (
+    ("female", "lida_dress_harness", None, "dress"),
+    ("female", "lida_asymmetric_dress", None, "dress"),
+    ("female", "lida_plunge_dress", None, "dress"),
+    ("female", "lida_skimpy_plate", "lida_skimpy_plate_legs", "legs"),
+    ("male", "lida_l_harness_1", None, "harness"),
+)
+
+
+def discover_body_targets(layers, gender, kind):
+    """Use real engine attribute bindings, not guessed male morph filenames."""
+    rel = PORTRAITS / (gender + "_body") / (gender + "_body.asset")
+    asset_path = next((root / rel for root in reversed(layers) if (root / rel).is_file()), None)
+    if asset_path is None:
+        return {}
+    text = asset_path.read_text(encoding="utf-8-sig")
+    text = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+    files = {}
+    for block in re.findall(r'\bblend_shape\s*=\s*\{([^{}]*)\}', text):
+        ident = re.search(r'\bid\s*=\s*"([^"]+)"', block)
+        filename = re.search(r'\btype\s*=\s*"([^"]+\.mesh)"', block)
+        if ident and filename:
+            path = Path(filename.group(1))
+            if not path.is_absolute() and ".." not in path.parts:
+                files[ident.group(1)] = path
+    # Restrict to clothing-relevant morphs, not animations or unrelated body
+    # features. Preserve any already declared accessory attributes.
+    allowed = {
+        "dress": r'(?:breast_shape_[1-4]|breast_size_[23]_(?:max|min)|hips_(?:max|min)|waist_(?:max|min)|butt_size_(?:max_1|max_2|min)|shoulders_(?:max|min)|muscular_type_2|slim_[12]|abs)',
+        "legs": r'(?:hips_(?:max|min)|waist_(?:max|min)|butt_size_(?:max_1|max_2|min)|muscular_type_2|slim_[12])',
+        "harness": r'(?:shoulders_(?:max|min)|muscular_type_[12]|muscular_[23]|slim_[12]|abs|chest_(?:max|min)|waist_(?:max|min)|arms_(?:max|min))',
+    }[kind]
+    targets = {}
+    for block in re.findall(r'\battribute\s*=\s*\{([^{}]*)\}', text):
+        attr = re.search(r'\bname\s*=\s*"bs_body_([^"]+)"', block)
+        blend = re.search(r'\bblend_shape\s*=\s*"([^"]+)"', block)
+        if not attr or not blend or not re.fullmatch(allowed, attr.group(1)):
+            continue
+        file = files.get(blend.group(1))
+        if file is not None and any((root / rel.parent / file).is_file() for root in layers):
+            targets[attr.group(1)] = file
+    return targets
+
+
+def generate_morph_profile(source, output, layers, profile):
+    """Generate local morphs; isolate unverified outfits in their own staging."""
+    total = 0
+    for folder, targets in PROFILES[profile].items():
+        count = transfer_accessory(source, output, layers, folder, targets)
+        print(f"{profile}: {folder}: {count} new morphs")
+        total += count
+    if profile == "cbo":
+        for gender, folder, basename, kind in EXPERIMENTAL_CBO:
+            label = gender + "/" + (basename or folder)
+            candidates = discover_body_targets(layers, gender, kind)
+            if not candidates:
+                print(f"WARNING: experimental {label}: no supported CBO morph bindings available; unchanged")
+                continue
+            try:
+                with tempfile.TemporaryDirectory(prefix="skimpy-morph-") as directory:
+                    scratch = Path(directory)
+                    count = transfer_accessory(source, scratch, layers, folder, candidates,
+                                               gender, basename, experimental=True)
+                    if count:
+                        shutil.copytree(scratch, output, dirs_exist_ok=True)
+                    total += count
+                    print(f"EXPERIMENTAL {label}: {count} new morphs (requires in-game test)")
+            except (OSError, ValueError, AssertionError, KeyError, IndexError, struct.error) as exc:
+                print(f"WARNING: experimental {label}: {exc}; unchanged")
+    return total
+
+
 def generate_morphs(source, output, layers, profile):
+    load_morph_dependencies()
     try:
-        from morph_generator import generate
-    except ImportError as exc:
-        raise ValueError("Morph generation requires NumPy and SciPy; run "
-                         "python -m pip install -r requirements-morphs.txt or use --skip-morphs.") from exc
-    try:
-        return generate(source, output, layers, profile)
-    except (AssertionError, KeyError, IndexError) as exc:
+        return generate_morph_profile(source, output, layers, profile)
+    except (AssertionError, KeyError, IndexError, struct.error) as exc:
         raise ValueError("Unsupported binary mesh format; use --skip-morphs to retain original models.") from exc
 
 
