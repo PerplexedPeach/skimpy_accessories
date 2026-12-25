@@ -45,7 +45,7 @@ class GeneratorTests(unittest.TestCase):
         inputs = (str(self.game) + "\n" if not (self.root / "settings.pkl").exists() else "")
         inputs += (str(mod) if mod else "") + "\n"
         result = subprocess.run(
-            [sys.executable, "-Werror", str(SCRIPT)], input=inputs, text=True,
+            [sys.executable, "-Werror", str(SCRIPT), "--legacy"], input=inputs, text=True,
             cwd=self.root, capture_output=True, timeout=15,
         )
         if expected_success:

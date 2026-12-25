@@ -567,7 +567,7 @@ def choose_cfp_cbo_patch(root):
             print("Invalid selection.")
 
 
-# Optional morph generation. The legacy workflow and --skip-morphs have
+# Optional morph generation. The --legacy workflow and --skip-morphs have
 # no third-party dependencies. Import the numerical stack only on demand.
 np = None
 cKDTree = None
@@ -1068,16 +1068,18 @@ def legacy_main():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Generate CK3 compatibility files")
-    parser.add_argument("--install", action="store_true", help="Select mods, generate and install local CK3 mods")
+    parser = argparse.ArgumentParser(description="Generate and install CK3 compatibility files")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--install", action="store_true", help="Guided installation (the default; retained for compatibility)")
+    mode.add_argument("--legacy", action="store_true", help="Original generator: write compatibility files without installing mods")
     parser.add_argument("--skip-morphs", action="store_true", help="Install generated definitions only; retain original meshes (use for untested body mods)")
     args = parser.parse_args()
-    if args.skip_morphs and not args.install:
-        parser.error("--skip-morphs requires --install")
-    if args.install:
-        install_main(morphs=not args.skip_morphs)
-    else:
+    if args.legacy:
+        if args.skip_morphs:
+            parser.error("--skip-morphs applies to guided installation, not --legacy")
         legacy_main()
+    else:
+        install_main(morphs=not args.skip_morphs)
 
 
 if __name__ == "__main__":
